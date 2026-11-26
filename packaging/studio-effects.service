@@ -23,7 +23,7 @@ After=studio-effects-loopback.service
 Type=simple
 
 # Defaults, overridable per user without editing this file.
-Environment=INPUT=/dev/video0
+Environment=INPUT=auto
 Environment=WIDTH=0
 Environment=HEIGHT=0
 Environment=FPS=0

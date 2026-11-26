@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 #[derive(Parser)]
 #[command(about = "NPU-accelerated camera background effects", version)]
 struct Args {
-    /// Camera to read: a /dev/video path, or a card label to look up.
-    #[arg(short, long, default_value = "/dev/video0")]
+    /// Camera to read: `auto` (pick the first real camera), a /dev/video path,
+    /// or a card label to look up.
+    #[arg(short, long, default_value = "auto")]
     input: String,
 
     /// v4l2loopback to publish to: a /dev/video path, or a card label to look
@@ -395,7 +396,9 @@ fn main() -> Result<()> {
 
     gst::init().context("initialising GStreamer")?;
 
-    let input = device::resolve(&args.input)?;
+    // Resolve output first so `auto` input selection never picks the loopback
+    // this daemon publishes to (which can land on /dev/video0 when it starts
+    // before USB cameras probe).
     let output = args
         .output
         .as_deref()
@@ -412,6 +415,19 @@ fn main() -> Result<()> {
             })
         })
         .transpose()?;
+
+    let input = if args.input.is_empty() || args.input.eq_ignore_ascii_case("auto") {
+        device::pick_default(output.as_deref())?
+    } else {
+        device::resolve(&args.input)?
+    };
+    if output.as_deref() == Some(input.as_str()) {
+        anyhow::bail!(
+            "input and output both resolved to {input} ({:?}); set INPUT to a camera card label \
+             or \"auto\" in ~/.config/studio-effects.conf (run --list-devices to see cameras)",
+            args.output.as_deref().unwrap_or(&input)
+        );
+    }
 
     let models = installed_models();
     // A path names one file and loads exactly that. Reducing it to its bare

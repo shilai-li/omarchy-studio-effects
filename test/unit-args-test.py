@@ -92,6 +92,10 @@ def main() -> None:
         if run([f"{flag}=banana"])[0]:
             failures.append(f"{flag}=banana was accepted; a typo would silently mean off")
 
+    # Empty INPUT must also parse, since a config file can leave INPUT= unset.
+    if not run(["--input="])[0]:
+        failures.append("--input='' was rejected; a config file can produce it")
+
     if failures:
         print(f"{len(failures)} failed\n")
         for f in failures:

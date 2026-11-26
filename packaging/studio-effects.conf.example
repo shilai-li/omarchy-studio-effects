@@ -7,9 +7,11 @@
 # and wins over the values here, so switching the camera off and on keeps what
 # you last chose rather than undoing it. Delete that file to go back to these.
 #
-# INPUT takes either a /dev/video path or a card label. Prefer the label:
-# numbers move between boots. `studio-effects-daemon --list-devices` prints both.
-INPUT=/dev/video0
+# INPUT takes `auto` (pick the first real capture camera, skipping loopbacks),
+# a card label, or a /dev/video path. Prefer `auto` or a label when choosing
+# between multiple cameras: device numbers move between boots.
+# `studio-effects-daemon --list-devices` prints every device and its label.
+INPUT=auto
 
 # What applications receive, and how fast. Zero, the default, picks for the
 # machine and then asks the camera what it has:
