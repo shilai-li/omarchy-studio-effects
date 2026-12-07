@@ -18,7 +18,7 @@ license=('MIT' 'Apache-2.0' 'GPL-3.0')
 # -base-libs, carries decodebin, videoconvert, videoscale and appsrc/appsink.
 # Nothing comes from -bad, whatever this once said about the jpeg decoding.
 depends=('openvino' 'gstreamer' 'gst-plugins-base' 'gst-plugins-good'
-         'v4l2loopback-dkms' 'v4l2loopback-utils'
+         'V4L2LOOPBACK-MODULE' 'v4l2loopback-utils'
          # Voice Focus: the RNNoise LADSPA plugin, run inside a PipeWire
          # filter-chain. A hard dependency because the unit ships enabled-able
          # and a filter-chain pointing at a missing plugin fails at load with
