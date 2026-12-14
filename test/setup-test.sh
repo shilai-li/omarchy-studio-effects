@@ -59,10 +59,10 @@ mkdir "$tmp/bin"
 cat > "$tmp/bin/pacman" <<'SH'
 #!/usr/bin/env bash
 if [ "$1" = -Q ]; then
-    [ "${TEST_OPENVINO:-2026.4.1}" != absent ] || exit 1
-    echo "openvino ${TEST_OPENVINO:-2026.4.1}-1"
+    [ "${TEST_OPENVINO:-2026.5.1}" != absent ] || exit 1
+    echo "openvino ${TEST_OPENVINO:-2026.5.1}-1"
 elif [ "$1" = -Si ]; then
-    echo "Version : ${TEST_REPO_OPENVINO:-2026.4.1}-1"
+    echo "Version : ${TEST_REPO_OPENVINO:-2026.5.1}-1"
 else
     exit 99
 fi

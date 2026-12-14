@@ -51,7 +51,7 @@ die()  { printf '\nCannot set up: %s\n' "$*" >&2; exit 1; }
 
 if [ -z "$method" ]; then
     say "Choose how to install Studio Effects:"
-    say "  1) Use prebuilt — no compilation; x86-64, OpenVINO 2026.4.1"
+    say "  1) Use prebuilt — no compilation; x86-64, OpenVINO 2026.5.1"
     say "  2) Build from source — uses your installed libraries; takes a few minutes"
     if [ "$dry" -eq 1 ]; then
         say "Use --release --dry-run or --build --dry-run to inspect either option."
@@ -84,13 +84,13 @@ if [ "$method" = release ]; then
     fi
     version=${version%-*}
     version=${version#*:}
-    [ "$version" = 2026.4.1 ] || die "this release needs OpenVINO 2026.4.1; yours is ${version:-unknown}. Choose Build from source instead."
+    [ "$version" = 2026.5.1 ] || die "this release needs OpenVINO 2026.5.1; yours is ${version:-unknown}. Choose Build from source instead."
 
     package=omarchy-studio-effects-0.1.0-4-x86_64.pkg.tar.zst
     url="https://github.com/shilai-li/omarchy-studio-effects/releases/download/v0.1.0/$package"
     # Pinned to the published SHA256SUMS; downloaded bytes cannot supply their
     # own expected checksum. Update these together when publishing a new binary.
-    checksum=6a8914f98206c8e719d74679da81b80221c991fdff237ce8dc15eb612f4dcaef
+    checksum=6c469e4a1e71f10d393f2ef950ed1f49b3dc67daa48bac7f302cdf7a5b7aca5d
     say "Install the v0.1.0 release (about 41 MB), verify its checksum, then run pacman."
     say "Installation asks for sudo and creates Studio Camera; camera and microphone stay off."
     if [ "$dry" -eq 1 ]; then

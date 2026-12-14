@@ -132,7 +132,7 @@ function parsePrebuilt(exitCode, output) {
     return "unavailable";
 }
 function prebuiltHint(status) {
-    if (status === "available") return "Download the prebuilt package. No compilation.\nx86-64, OpenVINO 2026.4.1.";
+    if (status === "available") return "Download the prebuilt package. No compilation.\nx86-64, OpenVINO 2026.5.1.";
     if (status === "checking") return "Checking for a published prebuilt package…";
     if (status === "unavailable") return "Unavailable — no release is currently published.";
     return "Unavailable — could not check releases. Press r to retry.";

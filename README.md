@@ -44,7 +44,7 @@ Open the widget's panel. If the daemon is missing, it offers two choices:
 
 - **Use prebuilt** — downloads and verifies the prebuilt package, then
   installs it. No compiler needed; the current release supports x86-64 with
-  OpenVINO 2026.4.1.
+  OpenVINO 2026.5.1.
 - **Build from source** — builds from the plugin's checkout against your
   installed libraries, then installs. Downloads build tools and models and
   takes a few minutes. Use this if the release does not match your system.
@@ -72,7 +72,7 @@ sudo pacman -U ./omarchy-studio-effects-0.1.0-4-x86_64.pkg.tar.zst
 omarchy plugin add https://github.com/shilai-li/omarchy-studio-effects.git --enable
 ```
 
-The release binary requires **OpenVINO 2026.4.1**. Its package dependency pins
+The release binary requires **OpenVINO 2026.5.1**. Its package dependency pins
 that version because OpenVINO patch releases change the library soname. If your
 system uses another version, build from source below; avoid downgrading your
 system's libraries to fit this binary. Pacman installs the package's runtime
