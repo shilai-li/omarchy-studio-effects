@@ -53,13 +53,16 @@ optdepends=('intel-npu-driver: segmentation on the NPU'
 source=("rvm_mobilenetv3.onnx::https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx"
         "rvm_mobilenetv3.pth::https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3.pth"
         "rvm-source.tar.gz::https://github.com/PeterL1n/RobustVideoMatting/archive/17d1774b032fd503bfe53c57d295db719f9e3da1.tar.gz"
-        "rvm-onnx-source.tar.gz::https://github.com/PeterL1n/RobustVideoMatting/archive/ebead27cb683e157b2bea7ca869daa820a07ba8f.tar.gz")
+        "rvm-onnx-source.tar.gz::https://github.com/PeterL1n/RobustVideoMatting/archive/ebead27cb683e157b2bea7ca869daa820a07ba8f.tar.gz"
+        "ppmattingv2-stdc1-human_512.onnx::https://huggingface.co/pstic/spatialthings-onnx/resolve/7e25d804fe6a8734148f6161315587bab04f3996/ppmattingv2-stdc1-human_512.onnx")
 noextract=('rvm_mobilenetv3.onnx' 'rvm_mobilenetv3.pth'
-           'rvm-source.tar.gz' 'rvm-onnx-source.tar.gz')
+           'rvm-source.tar.gz' 'rvm-onnx-source.tar.gz'
+           'ppmattingv2-stdc1-human_512.onnx')
 sha256sums=('88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828'
             '3c7c1d92033f7c38d6577c481d13a195d7d80a159b960f4f3119ac7b534cf4f8'
             'cb39aed8388bbde802a77a86aa5a8b9af4607538064ec904e077f439affc881a'
-            'ddfb4e85872342a8a32ed4703b5d0bc2ab2a23b9db885384b0e625e1f9c79062')
+            'ddfb4e85872342a8a32ed4703b5d0bc2ab2a23b9db885384b0e625e1f9c79062'
+            '448d0a5d143426057e6cedbd1711ee8059b4f7057e030f0a33cab3a1ed141567')
 
 _repo="$pkgname-$pkgver"
 
@@ -81,6 +84,8 @@ build() {
                                     models/segmentation.xml
   /usr/bin/python3 tools/convert.py "$srcdir/rvm_mobilenetv3.onnx" \
                                     models/matting.xml
+  /usr/bin/python3 tools/convert.py "$srcdir/ppmattingv2-stdc1-human_512.onnx" \
+                                    models/ppmatting.xml
   /usr/bin/python3 - <<'PY' > models/build-info.txt
 from datetime import datetime, timezone
 import numpy
@@ -117,7 +122,7 @@ package() {
   install -Dm755 daemon/target/release/studio-effects \
                  "$pkgdir/usr/bin/studio-effects"
 
-  for name in segmentation matting; do
+  for name in segmentation matting ppmatting; do
     install -Dm644 "models/$name.xml" \
                    "$pkgdir/usr/share/studio-effects/models/$name.xml"
     install -Dm644 "models/$name.bin" \

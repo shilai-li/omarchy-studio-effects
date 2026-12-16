@@ -164,11 +164,14 @@ struct Args {
     #[arg(long, default_value_t = 0.5)]
     mask_smoothing: f32,
 
-    /// Which model to segment with: `segmentation`, `matting`, or a path.
+    /// Which model to segment with: `segmentation`, `matting`, `ppmatting`, or
+    /// a path.
     ///
     /// segmentation  MediaPipe selfie segmentation. 0.8 ms, a hard-edged mask.
-    /// matting       RobustVideoMatting at 512x288. A true alpha matte with
+    /// matting       RobustVideoMatting at 640x352. A true alpha matte with
     ///               recurrent state, so edges hold still between frames.
+    /// ppmatting     PP-MattingV2 at 512x512. Sharp single-frame portrait
+    ///               matte (NPU/CPU).
     #[arg(long, default_value = "matting")]
     model: String,
 

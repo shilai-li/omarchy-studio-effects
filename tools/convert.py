@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Convert a segmentation ONNX into an OpenVINO IR the NPU will accept.
+"""Convert a segmentation or matting ONNX into an OpenVINO IR the NPU accepts.
 
-Handles both models this project can use:
+Handles all three models this project can use:
 
-  selfie_segmentation.onnx  one image in, one mask out
-  rvm_mobilenetv3.onnx      RobustVideoMatting: an image plus four recurrent
-                            state tensors in, an alpha matte and four new
-                            states out
+  selfie_segmentation.onnx       one image in, one mask out (256x256, FP16)
+  rvm_mobilenetv3.onnx           RobustVideoMatting: an image plus four
+                                 recurrent state tensors in, an alpha matte and
+                                 four new states out (640x352, FP16)
+  ppmattingv2-stdc1-human_512.onnx
+                                 PP-MattingV2: one image in, one alpha matte
+                                 out (512x512, FP32 -- FP16 weight compression
+                                 overflows to NaN on Intel NPU)
 
 The NPU plugin compiles only static shapes, so the dynamic batch the ONNX
 exports carry is pinned here rather than at load time -- a model that reshapes
@@ -31,19 +35,32 @@ from openvino.utils import replace_node
 # Segmentation's square input, which is what MediaPipe was trained at.
 SIDE = 256
 
+# PP-MattingV2's native trained square input. On this NPU (Core Ultra X7 358H):
+# 14.2 ms median at 512x512 (FP32 IR; FP16 weight compression overflows to NaN).
+PP_W, PP_H = 512, 512
+
 # RVM's input, the frame's own 16:9, and how much it downsamples before its
 # recurrent encoder. At 256x256 and 0.5 the encoder saw 128x128 of a squashed
-# frame and a waving hand's fingers merged into a blob; at 512x288 they come out
-# one by one. Its refiner returns the matte at the full 512x288. Measured on this
-# NPU (Core Ultra X7 358H): 7.1 ms at 256x256, 15.1 at 512x288, 22.2 at 640x352,
-# 55.8 at 512x288 with no downsampling -- so this is the largest that leaves a
-# 30 fps frame room for the rest of the loop.
-RVM_W, RVM_H = 512, 288
+# frame and a waving hand's fingers merged into a blob; at 512x288 (encoder
+# 256x144) they came out one by one; at 640x352 (encoder 320x176, 56% more
+# encoder pixels) collars and heads are crisper still. Measured on this NPU
+# (Core Ultra X7 358H, 30 fps cadence): 16.0 ms at 512x288, 18.7 ms at 640x352
+# (p95 20.1 ms), which leaves ~13 ms for the ~4.5 ms blur/blend inside 33.3 ms.
+RVM_W, RVM_H = 640, 352
 RVM_RATIO = 0.5
 
 
 def is_recurrent(model) -> bool:
     return any(p.get_friendly_name() == "downsample_ratio" for p in model.get_parameters())
+
+
+def is_ppmatting(model, src: Path) -> bool:
+    return "ppmatting" in src.name.lower() or (
+        len(model.inputs) == 1
+        and model.input(0).get_any_name() == "img"
+        and len(model.outputs) == 1
+        and model.output(0).get_any_name() == "fetch_name_0"
+    )
 
 
 def state_shapes(core, src: Path) -> dict:
@@ -68,6 +85,7 @@ def main() -> None:
 
     core = ov.Core()
     model = core.read_model(src)
+    compress_fp16 = True
 
     if is_recurrent(model):
         shapes = state_shapes(core, src)
@@ -85,10 +103,16 @@ def main() -> None:
             if "fgr" in result.output(0).get_names() or "fgr" in result.input_value(0).get_names():
                 model.remove_result(result)
         model.validate_nodes_and_infer_types()
+    elif is_ppmatting(model, src):
+        model.reshape({model.input(0): ov.PartialShape([1, 3, PP_H, PP_W])})
+        model.validate_nodes_and_infer_types()
+        # Compressing PP-MattingV2 weights to FP16 overflows inside its decoder
+        # and returns NaN on Intel NPU; keeping FP32 IR runs cleanly in ~14 ms.
+        compress_fp16 = False
     else:
         model.reshape({model.input(0): ov.PartialShape([1, 3, SIDE, SIDE])})
 
-    ov.save_model(model, dst, compress_to_fp16=True)
+    ov.save_model(model, dst, compress_to_fp16=compress_fp16)
 
     print(f"{src.name} -> {dst.name}")
     for port in (*model.inputs, *model.outputs):

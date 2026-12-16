@@ -430,34 +430,45 @@ settings, and the config keep their existing 1-3 total-pass values. Only the
 display is offset; stepping and clamping use the daemon's range, so an old
 saved setting keeps the same image after a widget update.
 
-**Two models, and the NPU's spare capacity is what pays for the second.**
+**Three models, and the NPU's spare capacity pays for the heavier two.**
 `segmentation` is MediaPipe selfie segmentation at 256x256; `matting` is
-RobustVideoMatting at 512x288, a true alpha matte with recurrent state, so hair
-reads as hair and edges hold still instead of shimmering. The grids differ, so
-nothing downstream may assume one: the segmenter reads every shape from the IR
-and reports it as `Segmenter::size`, and the upscaler, the mask filter, the
-subject box and the framing are sized from that -- and rebuilt when the model
-is switched.
+RobustVideoMatting at 640x352 (upgraded from 512x288 once the blur/fill
+optimizations below opened ~4 ms of frame headroom), a true alpha matte with
+recurrent state so hair reads as hair and edges hold still instead of
+shimmering; `ppmatting` is PP-MattingV2 (STDC1 human portrait matting,
+Apache-2.0) at its trained 512x512, a sharper single-frame matte that runs even
+faster on the NPU (14.2 ms median) at the cost of higher edge shimmer and no
+OpenVINO GPU support (see below). The grids differ, so nothing downstream may
+assume one: the segmenter reads every shape from the IR and reports it as
+`Segmenter::size`, and the upscaler, the mask filter, the subject box and the
+framing are sized from that -- and rebuilt when the model is switched.
 
-**Matting runs at 512x288 because 256x256 lost hands.** It used to share
-segmentation's 256x256, which squashed a 16:9 frame into a square, and its
+**Matting moved from 256x256 to 512x288, then to 640x352.** At 256x256 its
 `downsample_ratio` of 0.5 left the encoder 128x128: a finger was two or three
 pixels wide, and a waving hand came out as a blob that was blurred half the
-time. At 512x288 (encoder 256x144, refiner back to 512x288) the fingers come
-out one by one. Compared offline, both IRs fed the same recorded clip of a
-waving hand; box-averaging the input instead of nearest sampling changed
-nothing visible, so the cheap sampling stayed.
+time. At 512x288 (encoder 256x144) fingers came out one by one; at 640x352
+(encoder 320x176, 56% more encoder pixels, refiner 640x352) collars and head
+edges sharpen further. Measured on this NPU (OpenVINO 2026.5.1, 30 fps cadence,
+real 1080p dim-room frames):
 
-`tools/bench.py`, back to back on this NPU: 7.1 ms at 256x256, 15.1 at 512x288,
-22.2 at 640x352, 55.8 at 512x288 with no downsampling. At a real 30 fps cadence
-the NPU's per-inference overhead is most of the latency: 12.3-17.7 ms for the
-512x288 IR across rounds, with the same rounds swinging 5 ms on their own. A
-live comparison once reported both sizes at 12.3 ms in the daemon; it was void,
-because both runs loaded the installed 256x256 model -- see "A model path loads
-that file" below. `tools/load.py` puts the model alone at 0.75 ms of CPU a frame on the
-NPU and 3.2 on the GPU. **The CPU fallback is the casualty**: 111 ms a frame on
-one thread here, 18.6 with all of them, so a machine without an NPU or a GPU
-plugin cannot hold 30 fps on matting and should use `MODEL=segmentation`.
+| model | input | IR size | NPU median (p95) | GPU median | raw edge jitter | notes |
+|---|---|---:|---:|---:|---:|---|
+| RVM MobileNetV3 | 512x288 (r=0.5) | 8.3 MB | 16.0 ms (17.3) | 3.2 ms | 0.078 | previous default |
+| **RVM MobileNetV3** | **640x352 (r=0.5)** | **8.3 MB** | **18.7 ms (20.1)** | **4.3 ms** | **0.082** | **default `matting`** |
+| RVM MobileNetV3 | 768x432 (r=0.375) | 8.3 MB | 17.1 ms (19.7) | 5.0 ms | 0.079 | |
+| **PP-MattingV2 (FP32)** | **512x512** | **36.6 MB** | **14.2 ms (14.7)** | *SIGABRT* | **0.178** | **optional `ppmatting`; sharper stills, FP16 overflows to NaN** |
+| PP-MattingV2 (FP32) | 640x352 | 36.6 MB | 12.9 ms (13.3) | *SIGABRT* | 0.204 | |
+| MODNet | 512x288 | 13.8 MB | 17.9 ms (20.2) | 8.0 ms | 0.351 | dropped jacket & hair in dim light |
+| RMBG-1.4 | 1024x1024 | 89.2 MB | 41.6 ms (43.5) | — | 0.232 | clean mask, misses 30 fps; broken at 512x288 |
+| BiRefNet_lite | 1024x1024 | 114.5 MB | timeout >120s | — | — | hardcoded 1024x1024, unusable on NPU |
+
+**PP-MattingV2 needs FP32 IR and is NPU/CPU only.** Compressing its weights to
+FP16 (`compress_to_fp16=True`) overflows inside its decoder and outputs `NaN`
+on Intel NPU, so `tools/convert.py` keeps FP32 weights. OpenVINO 2026.5.1's GPU
+plugin aborts (`SIGABRT` in `kernel_selector::Tensor::DataTensor`) compiling
+it; on NPU machines the NPU wins first, and on GPU-only machines `matting`
+(RVM) stays the default. **The CPU fallback is still the casualty for matting**:
+a machine without an NPU or GPU plugin should use `MODEL=segmentation`.
 
 **The blur is of the background only, or the subject glows into it.**
 Blurring the whole frame and pasting the sharp subject back smears the subject

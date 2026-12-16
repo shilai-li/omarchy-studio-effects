@@ -48,11 +48,26 @@ The full upstream release licence is preserved in
 
 **Modification notice:** Omarchy Studio Effects converts the release ONNX into
 `matting.xml` / `matting.bin`, freezes `downsample_ratio` at `0.5`, pins the image
-input to `[1,3,288,512]`, discovers and fixes recurrent-state shapes with a CPU
+input to `[1,3,352,640]`, discovers and fixes recurrent-state shapes with a CPU
 inference, removes the unused `fgr` foreground output, and compresses
 floating-point weights to FP16. The installed build
 record gives the conversion date and tool versions. The converted model remains
 GPL-3.0. We do not change the upstream PyTorch weights or source archives.
+
+## PP-MattingV2 — Apache-2.0
+
+PP-MattingV2 (STDC1 human portrait matting) is from Baidu's PaddleSeg project
+under Apache-2.0, preserved in [LICENSE-Apache-2.0.txt](LICENSE-Apache-2.0.txt):
+
+- Upstream project: <https://github.com/PaddlePaddle/PaddleSeg> (`Matting/`)
+- ONNX export: <https://huggingface.co/pstic/spatialthings-onnx/resolve/7e25d804fe6a8734148f6161315587bab04f3996/ppmattingv2-stdc1-human_512.onnx>
+- Verified revision: `7e25d804fe6a8734148f6161315587bab04f3996`
+- SHA-256: `448d0a5d143426057e6cedbd1711ee8059b4f7057e030f0a33cab3a1ed141567`
+
+**Modification notice:** Omarchy Studio Effects converts the ONNX into
+`ppmatting.xml` / `ppmatting.bin`, pins its input to `[1,3,512,512]`, and keeps
+FP32 weights (`compress_to_fp16=False`, because FP16 weight compression
+overflows to `NaN` on Intel NPU). The converted model remains Apache-2.0.
 
 ### Materials included with the binary package
 

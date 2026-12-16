@@ -160,7 +160,13 @@ impl Segmenter {
             inputs.push((node.get_name()?, shape.get_dimensions().to_vec()));
         }
         let recurrent = inputs.iter().any(|(n, _)| n == "r1i");
-        let spec = Spec { recurrent, inputs, device };
+        let name = std::path::Path::new(model_xml)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| if recurrent { "matting".into() } else { "segmentation".into() });
+        let spec = Spec { recurrent, inputs, device, name };
 
         // The CPU plugin left alone spreads one inference across every
         // thread and spins them between frames. Measured on an i5-8250U
@@ -191,8 +197,8 @@ impl Segmenter {
 
     /// Compile for the device and build everything an inference needs.
     fn assemble(core: &mut Core, model: &Model, spec: &Spec, threads: Option<usize>) -> Result<Self> {
-        let Spec { recurrent, inputs, device } = spec;
-        let (recurrent, device) = (*recurrent, device.clone());
+        let Spec { recurrent, inputs, device, name } = spec;
+        let (recurrent, device, name) = (*recurrent, device.clone(), name.clone());
         let device_type: DeviceType = device.parse().expect("DeviceType parsing is infallible");
 
         // A compiler that aborts -- the NPU's did, on a model with a dynamic
@@ -271,7 +277,7 @@ impl Segmenter {
             size,
             recurrent,
             device,
-            model: if recurrent { "matting".into() } else { "segmentation".into() },
+            model: name,
             threads,
         })
     }
@@ -350,6 +356,7 @@ struct Spec {
     /// Each input's name and static shape.
     inputs: Vec<(String, Vec<i64>)>,
     device: String,
+    name: String,
 }
 
 /// The longest one inference may take on the CPU, in milliseconds: 60% of a
