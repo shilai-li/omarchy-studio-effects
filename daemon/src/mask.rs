@@ -10,7 +10,6 @@
 
 pub struct MaskFilter {
     previous: Vec<f32>,
-    scratch: Vec<f32>,
     have_previous: bool,
     gain: f32,
     smoothing: f32,
@@ -30,7 +29,6 @@ impl MaskFilter {
     pub fn new(gain: f32, smoothing: f32, len: usize) -> Self {
         Self {
             previous: vec![0.0; len],
-            scratch: vec![0.0; len],
             have_previous: false,
             gain: gain.max(1.0),
             smoothing: smoothing.clamp(0.0, 0.95),
@@ -60,57 +58,81 @@ impl MaskFilter {
         Self { motion: Some(threshold.max(1e-3)), ..Self::new(gain, smoothing, len) }
     }
 
-    /// Steepen the model's probability around the halfway mark.
-    ///
-    /// Pushes confident pixels to a solid 0 or 1 while leaving a narrow band of
-    /// genuine blending at the silhouette, which is what keeps hair looking like
-    /// hair. A hard threshold would do the first part and ruin the second.
-    #[inline]
-    fn contrast(&self, p: f32) -> f32 {
-        let t = ((p - 0.5) * self.gain + 0.5).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t) // smoothstep
-    }
-
     /// Condition one frame's mask, in place.
     pub fn apply(&mut self, mask: &mut [f32]) {
         if let Some(threshold) = self.motion {
-            self.apply_motion_adaptive(mask, threshold);
-            return;
+            filter_motion_adaptive(mask, &mut self.previous, self.have_previous, self.gain, self.smoothing, threshold);
+        } else {
+            filter_plain(mask, &mut self.previous, self.have_previous, self.gain, self.smoothing);
         }
-        for (i, p) in mask.iter().enumerate() {
-            self.scratch[i] = self.contrast(*p);
-        }
-
-        // Blend toward the previous frame to stop edges shimmering while the
-        // subject holds still. Kept modest by default: this is a lag, and too
-        // much of it smears the silhouette behind anyone who moves quickly --
-        // trading the flicker for a worse version of the problem above.
-        if self.have_previous && self.smoothing > 0.0 {
-            let keep = self.smoothing;
-            for (s, prev) in self.scratch.iter_mut().zip(&self.previous) {
-                *s = prev * keep + *s * (1.0 - keep);
-            }
-        }
-
-        self.previous.copy_from_slice(&self.scratch);
         self.have_previous = true;
-        mask.copy_from_slice(&self.scratch);
     }
+}
 
-    /// Smooth the raw probability by how little it moved, then steepen it.
-    /// `previous` holds the smoothed raw values, not the steepened ones.
-    fn apply_motion_adaptive(&mut self, mask: &mut [f32], threshold: f32) {
-        if self.have_previous && self.smoothing > 0.0 {
-            let keep = self.smoothing;
-            for (p, prev) in mask.iter_mut().zip(&self.previous) {
-                let k = keep * (1.0 - (*p - prev).abs() / threshold).max(0.0);
-                *p = prev * k + *p * (1.0 - k);
-            }
+/// Steepen the model's probability around the halfway mark.
+///
+/// Pushes confident pixels to a solid 0 or 1 while leaving a narrow band of
+/// genuine blending at the silhouette, which is what keeps hair looking like
+/// hair. A hard threshold would do the first part and ruin the second.
+#[inline(always)]
+fn contrast(p: f32, gain: f32) -> f32 {
+    let t = ((p - 0.5) * gain + 0.5).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t) // smoothstep
+}
+
+dispatch! {
+    fn filter_plain(mask: &mut [f32], previous: &mut [f32], have_previous: bool, gain: f32, smoothing: f32)
+        => filter_plain_inner(mask, previous, have_previous, gain, smoothing);
+}
+
+#[inline(always)]
+fn filter_plain_inner(mask: &mut [f32], previous: &mut [f32], have_previous: bool, gain: f32, smoothing: f32) {
+    // Blend toward the previous frame to stop edges shimmering while the
+    // subject holds still. Kept modest by default: this is a lag, and too much
+    // of it smears the silhouette behind anyone who moves quickly.
+    if have_previous && smoothing > 0.0 {
+        let inv = 1.0 - smoothing;
+        for (p, prev) in mask.iter_mut().zip(previous.iter_mut()) {
+            let c = contrast(*p, gain);
+            let s = *prev * smoothing + c * inv;
+            *prev = s;
+            *p = s;
         }
-        self.previous.copy_from_slice(mask);
-        self.have_previous = true;
-        for p in mask.iter_mut() {
-            *p = self.contrast(*p);
+    } else {
+        for (p, prev) in mask.iter_mut().zip(previous.iter_mut()) {
+            let c = contrast(*p, gain);
+            *prev = c;
+            *p = c;
+        }
+    }
+}
+
+dispatch! {
+    fn filter_motion_adaptive(mask: &mut [f32], previous: &mut [f32], have_previous: bool, gain: f32,
+                              smoothing: f32, threshold: f32)
+        => filter_motion_adaptive_inner(mask, previous, have_previous, gain, smoothing, threshold);
+}
+
+/// Smooth the raw probability by how little it moved, then steepen it, in one
+/// fused pass. `previous` holds the smoothed raw values, not the steepened ones.
+#[inline(always)]
+fn filter_motion_adaptive_inner(mask: &mut [f32], previous: &mut [f32], have_previous: bool, gain: f32,
+                                smoothing: f32, threshold: f32) {
+    if have_previous && smoothing > 0.0 {
+        let inv_threshold = 1.0 / threshold;
+        for (p, prev) in mask.iter_mut().zip(previous.iter_mut()) {
+            let cur = *p;
+            let pr = *prev;
+            let k = smoothing * (1.0 - (cur - pr).abs() * inv_threshold).max(0.0);
+            let smoothed = pr * k + cur * (1.0 - k);
+            *prev = smoothed;
+            *p = contrast(smoothed, gain);
+        }
+    } else {
+        for (p, prev) in mask.iter_mut().zip(previous.iter_mut()) {
+            let cur = *p;
+            *prev = cur;
+            *p = contrast(cur, gain);
         }
     }
 }

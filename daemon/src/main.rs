@@ -547,12 +547,18 @@ fn main() -> Result<()> {
 
     // The output half is optional so the pipeline can be measured on a machine
     // with no spare loopback device -- creating one needs root.
+    //
+    // Output caps are set from the first camera frame's VideoInfo (carrying its
+    // colorimetry and chroma-site) rather than fixed in the launch string.
+    // Leaving colorimetry unspecified at 1080p makes GStreamer infer BT.709 on
+    // appsrc while v4l2sink fixates to BT.601 (2:4:7:1), which disables
+    // passthrough on videoconvert and burns ~30% of a core running a full-frame
+    // BT.709->BT.601 matrix conversion over pixels that were already BT.601.
     let out = output
         .as_ref()
         .map(|dev| -> Result<(gst::Pipeline, gst_app::AppSrc)> {
             let desc = format!(
                 "appsrc name=src is-live=true format=time \
-                 caps=video/x-raw,format=NV12,width={out_w},height={out_h},framerate={fps_text} \
                  ! videoconvert ! v4l2sink device={dev} sync=false",
             );
             let p = gst::parse::launch(&desc)
@@ -597,11 +603,23 @@ fn main() -> Result<()> {
 
     // The published frame, built fresh each time rather than copied from the
     // input: the input is the capture size and this is the output size.
-    let out_info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, out_w, out_h)
+    // Rebuilt with the input's colorimetry once the first frame arrives so
+    // videoconvert on the output pipeline stays in passthrough.
+    let mut out_info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, out_w, out_h)
         .fps(gst::Fraction::new(fps.0, fps.1))
         .build()?;
     let out_y_stride = out_info.stride()[0] as usize;
     let out_uv_stride = out_info.stride()[1] as usize;
+
+    // Recycle output NV12 buffers instead of allocating and freeing ~3 MB via
+    // malloc/mmap on every frame.
+    let out_pool = gst::BufferPool::new();
+    {
+        let mut cfg = out_pool.config();
+        cfg.set_params(Some(&out_info.to_caps()?), out_info.size() as u32, 2, 0);
+        out_pool.set_config(cfg)?;
+        out_pool.set_active(true)?;
+    }
 
     // The sharp frame at output size: the capture, cropped and scaled. The
     // composite needs it alongside the blurred copy, so it cannot be built in
@@ -746,6 +764,8 @@ fn main() -> Result<()> {
 
     let camera = pipeline.by_name("camera");
     let mut announced = false;
+    let mut cached_in_caps: Option<gst::Caps> = None;
+    let mut cached_in_info: Option<gst_video::VideoInfo> = None;
 
     loop {
         let sample = match sink.pull_sample() {
@@ -776,7 +796,21 @@ fn main() -> Result<()> {
                 );
             }
         }
-        let info = gst_video::VideoInfo::from_caps(sample.caps().context("sample had no caps")?)?;
+        let sample_caps = sample.caps().context("sample had no caps")?;
+        if cached_in_caps.as_deref() != Some(sample_caps) {
+            let parsed = gst_video::VideoInfo::from_caps(sample_caps)?;
+            out_info = gst_video::VideoInfo::builder(gst_video::VideoFormat::Nv12, out_w, out_h)
+                .fps(gst::Fraction::new(fps.0, fps.1))
+                .colorimetry(&parsed.colorimetry())
+                .chroma_site(parsed.chroma_site())
+                .build()?;
+            if let Some((_, src)) = &out {
+                src.set_caps(Some(&out_info.to_caps()?));
+            }
+            cached_in_caps = Some(sample_caps.to_owned());
+            cached_in_info = Some(parsed);
+        }
+        let info = cached_in_info.as_ref().expect("set above");
         let src_buf = sample.buffer().context("sample had no buffer")?;
 
         // Strides live on the VideoInfo, not the frame: v4l2 pads rows, so a
@@ -870,7 +904,7 @@ fn main() -> Result<()> {
         timings.prep += t.elapsed().as_secs_f64() * 1e3;
 
         let t = Instant::now();
-        mask.copy_from_slice(seg.infer()?);
+        seg.infer_into(&mut mask)?;
         timings.infer += t.elapsed().as_secs_f64() * 1e3;
         mask_filter.apply(&mut mask);
 
@@ -924,7 +958,9 @@ fn main() -> Result<()> {
         };
         timings.frame += t.elapsed().as_secs_f64() * 1e3;
 
-        let mut dst = gst::Buffer::with_size(out_info.size())?;
+        let mut dst = out_pool
+            .acquire_buffer(None)
+            .map_err(|e| anyhow::anyhow!("acquiring output buffer: {e:?}"))?;
         {
             let dst_ref = dst.get_mut().expect("a freshly made buffer is writable");
             let mut out_frame = gst_video::VideoFrameRef::from_buffer_ref_writable(dst_ref, &out_info)?;

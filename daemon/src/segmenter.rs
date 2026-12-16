@@ -1,7 +1,7 @@
 //! Model loading, device selection and one inference per frame.
 
 use anyhow::{Context, Result};
-use openvino::{Core, DeviceType, ElementType, InferRequest, Model, RwPropertyKey, Shape, Tensor};
+use openvino::{Core, DeviceType, InferRequest, Model, RwPropertyKey, Tensor};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -17,18 +17,19 @@ const PREFERENCE: [&str; 3] = ["NPU", "GPU", "CPU"];
 /// which is what makes its edges hold still instead of shimmering. That memory
 /// is four tensors handed back in on the next frame, and dropping them would
 /// leave a model that is merely slower than a per-frame one.
+///
+/// Both handles are borrowed directly from the `InferRequest` (plugin-owned
+/// DMA buffers on NPU/GPU) so every frame only copies output -> input without
+/// calling `set_tensor` or re-importing host memory.
 struct Recurrent {
-    input: String,
-    output: String,
-    tensor: Tensor,
+    input: Tensor,
+    output: Tensor,
 }
 
 pub struct Segmenter {
     request: InferRequest,
     input: Tensor,
-    /// Which output carries the mask. Named, because a matting model also
-    /// returns a foreground image and its own next states.
-    mask_output: String,
+    output: Tensor,
     states: Vec<Recurrent>,
     mask: Vec<f32>,
     /// The model's input grid, and so the mask's.
@@ -213,10 +214,12 @@ impl Segmenter {
             let _ = std::fs::remove_file(path);
         }
         let mut compiled = compiled.with_context(|| format!("compiling the model for {device}"))?;
-        let mut request = compiled.create_infer_request()?;
+        let request = compiled.create_infer_request()?;
 
-        // Allocated once and refilled per frame; the model's shape is static
-        // precisely so this never has to be rebuilt.
+        // Borrow the plugin's own tensors once and refill them in place. On the
+        // NPU those are zero-copy DMA buffers, and keeping them bound avoids
+        // calling `set_tensor` on every frame (which cost ~0.55 ms of CPU and
+        // ~0.75 ms of wall latency per frame on matting).
         let (image_input, image_shape) = inputs
             .iter()
             .find(|(n, _)| !recurrent || n == "src")
@@ -225,13 +228,17 @@ impl Segmenter {
             [1, 3, h, w] if h > 1 && w > 1 => MaskSize { w: w as usize, h: h as usize },
             _ => anyhow::bail!("expected an image input of [1, 3, H, W], got {image_shape:?}"),
         };
-        let input = Tensor::new(ElementType::F32, &Shape::new(image_shape)?)?;
-        request.set_tensor(image_input, &input)?;
+        let input = request.get_tensor(image_input)?;
+        let output = if recurrent {
+            request.get_tensor("pha")?
+        } else {
+            request.get_output_tensor()?
+        };
 
         // The states start at zero, which is what "no previous frame" means to
         // the model, and are then carried forward for the life of the daemon.
         //
-        // Zeroing them is not a formality. `Tensor::new` hands back
+        // Zeroing them is not a formality. Newly allocated tensors hold
         // uninitialised memory, and whatever happens to be in it goes straight
         // into a recurrence: one NaN in the first frame's state is fed back as
         // the next frame's input forever, and the model returns NaN for the
@@ -240,18 +247,17 @@ impl Segmenter {
         let mut states = Vec::new();
         if recurrent {
             for name in ["r1", "r2", "r3", "r4"] {
-                let input = format!("{name}i");
-                let (_, dims) = inputs
-                    .iter()
-                    .find(|(n, _)| *n == input)
-                    .with_context(|| format!("the matting model has no {input} input"))?;
-                let mut tensor = Tensor::new(ElementType::F32, &Shape::new(dims)?)?;
-                tensor.get_data_mut::<f32>()?.fill(0.0);
-                request.set_tensor(&input, &tensor)?;
+                let in_name = format!("{name}i");
+                let out_name = format!("{name}o");
+                if !inputs.iter().any(|(n, _)| *n == in_name) {
+                    anyhow::bail!("the matting model has no {in_name} input");
+                }
+                let mut in_tensor = request.get_tensor(&in_name)?;
+                in_tensor.get_data_mut::<f32>()?.fill(0.0);
+                let out_tensor = request.get_tensor(&out_name)?;
                 states.push(Recurrent {
-                    input,
-                    output: format!("{name}o"),
-                    tensor,
+                    input: in_tensor,
+                    output: out_tensor,
                 });
             }
         }
@@ -259,7 +265,7 @@ impl Segmenter {
         Ok(Self {
             request,
             input,
-            mask_output: if recurrent { "pha".into() } else { String::new() },
+            output,
             states,
             mask: vec![0.0; size.len()],
             size,
@@ -304,40 +310,36 @@ impl Segmenter {
         Ok(self.input.get_data_mut::<f32>()?)
     }
 
-    /// Run one inference and hand back the foreground mask, `size` in shape.
-    ///
-    /// The result is copied out rather than borrowed from the request: the
-    /// output tensor is owned by the request, and handing out a slice into it
-    /// would either fight the borrow checker for the rest of the frame or need
-    /// an `unsafe` that outlives the next infer(). A 256 KB memcpy costs far
-    /// less than the composite that follows it.
-    pub fn infer(&mut self) -> Result<&[f32]> {
+    /// Run one inference and write the foreground mask directly into `dst`,
+    /// avoiding a second copy through `self.mask`.
+    pub fn infer_into(&mut self, dst: &mut [f32]) -> Result<()> {
         self.request.infer()?;
 
-        let out = if self.mask_output.is_empty() {
-            self.request.get_output_tensor()?
-        } else {
-            self.request.get_tensor(&self.mask_output)?
-        };
-        let values = out.get_data::<f32>()?;
+        let values = self.output.get_data::<f32>()?;
         anyhow::ensure!(
-            values.len() == self.mask.len(),
+            values.len() == dst.len(),
             "the model returned {} mask values for a {}x{} input",
             values.len(),
             self.size.w,
             self.size.h
         );
-        self.mask.copy_from_slice(values);
+        dst.copy_from_slice(values);
 
-        // Carry the model's memory into the next frame. Copied rather than
-        // swapped because the request holds these tensors: handing it a
-        // different one each frame would mean re-binding every input.
+        // Carry the model's memory into the next frame in place, keeping the
+        // plugin's own tensors bound so OpenVINO never has to re-import them.
         for state in &mut self.states {
-            let produced = self.request.get_tensor(&state.output)?;
-            let source: &[f32] = produced.get_data::<f32>()?;
-            state.tensor.get_data_mut::<f32>()?.copy_from_slice(source);
-            self.request.set_tensor(&state.input, &state.tensor)?;
+            let source: &[f32] = state.output.get_data::<f32>()?;
+            state.input.get_data_mut::<f32>()?.copy_from_slice(source);
         }
+        Ok(())
+    }
+
+    /// Run one inference and hand back the foreground mask, `size` in shape.
+    pub fn infer(&mut self) -> Result<&[f32]> {
+        let mut mask = std::mem::take(&mut self.mask);
+        let result = self.infer_into(&mut mask);
+        self.mask = mask;
+        result?;
         Ok(&self.mask)
     }
 }

@@ -55,6 +55,7 @@ pub struct Fill {
     sums: Vec<Vec<f32>>,
     weights: Vec<f32>,
     scratch: Vec<f32>,
+    box_sums: Vec<f32>,
     est: Vec<f32>,
     keeps: Vec<u8>,
     isums: Vec<Vec<u32>>,
@@ -74,28 +75,23 @@ impl Fill {
     /// part of the mask the output shows -- and its quantised mask are both
     /// taken from it.
     pub fn luma(&mut self, p: &mut [u8], pw: usize, ph: usize, scale: usize, r: usize, like: &MaskUpscaler) {
-        let mut slots = std::mem::take(&mut self.luma);
-        self.plane::<1>(&mut slots, p, pw, ph, scale, r, like);
-        self.luma = slots;
+        fill_luma_plane(self, p, pw, ph, scale, r, like);
     }
 
     /// The same for the interleaved chroma plane; `scale` is in full-size luma
     /// pixels, so twice the luma plane's.
     pub fn chroma(&mut self, p: &mut [u8], pw: usize, ph: usize, scale: usize, r: usize, like: &MaskUpscaler) {
-        let mut slots = std::mem::take(&mut self.chroma);
-        self.plane::<2>(&mut slots, p, pw, ph, scale, r, like);
-        self.chroma = slots;
+        fill_chroma_plane(self, p, pw, ph, scale, r, like);
     }
 
     /// Background samples come back exactly as they were.
     ///
-    /// Half what the first version cost -- 1.83 ms to 0.94 at 1080p, radius
-    /// 20, P-core -- for the same bytes, which `the_fill_is_what_it_was` holds
-    /// it to. The mask is quantised once, by the frame's upscaler, rather than
-    /// again here; everything per sample is done only between the first and
-    /// last subject column of a row, since a background sample keeps itself;
-    /// and the block sums are integers. Those are exact where the floats were
-    /// exact too: a block's sum stays far under 2^24.
+    /// Runs under `dispatch!` (AVX2 / baseline), skips filling `keeps` outside
+    /// each row's subject span, accumulates pure-background blocks without
+    /// reading `keeps` or multiplying per sample, and runs both `keep` and
+    /// `mix` branchlessly in `u16`. `the_fill_is_what_it_was` pins every byte
+    /// to the original float implementation.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn plane<const C: usize>(&mut self, slots: &mut Slots<C>, p: &mut [u8], pw: usize, ph: usize, scale: usize,
                              r: usize, like: &MaskUpscaler) {
@@ -112,22 +108,41 @@ impl Fill {
         }
 
         // How much of each sample is background to keep, once for both
-        // passes. Outside a row's span the alpha is zero and the sample keeps
-        // all of itself.
+        // passes. Outside a row's span the alpha is zero and `keep == 255`:
+        // neither pass needs `keeps` written there, except the at-most-2*block
+        // boundary margins inside blocks that straddle `c0` or `c1` on stepped
+        // rows.
         self.keeps.resize(pw * ph, 0);
         self.spans.resize(ph, (0, 0));
+        let step = if block >= 2 { 2 } else { 1 };
         let mut any = false;
         for row in 0..ph {
             let (a0, a1, af, c0, c1) = alpha.rows_span(row, ph);
+            let (c0, c1) = (c0.min(pw), c1.min(pw));
+            self.spans[row] = (c0, c1);
+            if c1 <= c0 {
+                continue;
+            }
             let keeps = &mut self.keeps[row * pw..][..pw];
-            keeps.fill(255);
+            let (af, akeep) = (af as u16, 256 - af as u16);
             let mut held = 0u8;
             for ((k, &x0), &x1) in keeps[c0..c1].iter_mut().zip(&a0[c0..c1]).zip(&a1[c0..c1]) {
-                *k = keep(lerp(x0, x1, af));
-                held |= !*k;
+                let a = (u16::from(x0) * akeep + u16::from(x1) * af) >> 8;
+                let kv = keep16(a);
+                *k = kv;
+                held |= !kv;
             }
             any |= held != 0;
-            self.spans[row] = (c0, c1);
+            if row % step == 0 {
+                let b0 = (c0 / block) * block;
+                let b1 = (c1.div_ceil(block) * block).min(pw);
+                if b0 < c0 {
+                    keeps[b0..c0].fill(255);
+                }
+                if c1 < b1 {
+                    keeps[c1..b1].fill(255);
+                }
+            }
         }
         if !any {
             return;
@@ -137,7 +152,9 @@ impl Fill {
         // weights. A block's average is all that is kept, so blocks are read
         // at every other row and column: a quarter of the samples, within a
         // level. Sums and weights are thinned alike, so their ratio is
-        // unchanged.
+        // unchanged. Blocks outside `[c0, c1)` have `k == 255` everywhere, so
+        // they sum raw samples and scale by 255 once per block without reading
+        // `keeps`.
         self.isums.resize_with(C, Vec::new);
         for s in &mut self.isums {
             s.clear();
@@ -145,24 +162,73 @@ impl Fill {
         }
         self.iweights.clear();
         self.iweights.resize(n, 0);
-        let step = if block >= 2 { 2 } else { 1 };
         for row in (0..ph).step_by(step) {
             let line = &p[row * pw * C..][..pw * C];
             let keeps = &self.keeps[row * pw..][..pw];
             let base = (row / block) * grid.w;
-            for (bx, (px, ks)) in line.chunks(block * C).zip(keeps.chunks(block)).enumerate() {
-                let mut weight = 0u32;
+            let (c0, c1) = self.spans[row];
+            let (bx_lo, bx_hi) = if c1 > c0 {
+                (c0 / block, c1.div_ceil(block).min(grid.w))
+            } else {
+                (grid.w, grid.w)
+            };
+            // Pure-background blocks left of the subject.
+            for (bx, px) in line[..(bx_lo * block).min(pw) * C].chunks(block * C).enumerate() {
+                let mut count = 0u32;
                 let mut sums = [0u32; C];
-                for (px, &k) in px.chunks_exact(C).zip(ks).step_by(step) {
-                    let k = u32::from(k);
-                    weight += k;
+                for sample in px.chunks_exact(C).step_by(step) {
+                    count += 1;
                     for c in 0..C {
-                        sums[c] += u32::from(px[c]) * k;
+                        sums[c] += u32::from(sample[c]);
                     }
                 }
-                self.iweights[base + bx] += weight;
+                self.iweights[base + bx] += count * 255;
                 for c in 0..C {
-                    self.isums[c][base + bx] += sums[c];
+                    self.isums[c][base + bx] += sums[c] * 255;
+                }
+            }
+            // Blocks overlapping the subject span.
+            if bx_lo < bx_hi {
+                let start = bx_lo * block;
+                let end = (bx_hi * block).min(pw);
+                for (off, (px, ks)) in line[start * C..end * C]
+                    .chunks(block * C)
+                    .zip(keeps[start..end].chunks(block))
+                    .enumerate()
+                {
+                    let bx = bx_lo + off;
+                    let mut weight = 0u32;
+                    let mut sums = [0u32; C];
+                    for (sample, &k) in px.chunks_exact(C).zip(ks).step_by(step) {
+                        let k = u32::from(k);
+                        weight += k;
+                        for c in 0..C {
+                            sums[c] += u32::from(sample[c]) * k;
+                        }
+                    }
+                    self.iweights[base + bx] += weight;
+                    for c in 0..C {
+                        self.isums[c][base + bx] += sums[c];
+                    }
+                }
+            }
+            // Pure-background blocks right of the subject.
+            let right_start = bx_hi * block;
+            if right_start < pw {
+                for (off, px) in line[right_start * C..].chunks(block * C).enumerate() {
+                    let bx = bx_hi + off;
+                    let mut count = 0u32;
+                    let mut sums = [0u32; C];
+                    for sample in px.chunks_exact(C).step_by(step) {
+                        count += 1;
+                        for c in 0..C {
+                            sums[c] += u32::from(sample[c]);
+                        }
+                    }
+                    self.iweights[base + bx] += count * 255;
+                    for c in 0..C {
+                        self.isums[c][base + bx] += sums[c] * 255;
+                    }
                 }
             }
         }
@@ -181,13 +247,14 @@ impl Fill {
         self.scratch.resize(n, 0.0);
         for plane in self.sums.iter_mut().chain(std::iter::once(&mut self.weights)) {
             for _ in 0..3 {
-                box_f32(plane, &mut self.scratch, grid.w, grid.h, reach);
+                box_f32_with_sums(plane, &mut self.scratch, &mut self.box_sums, grid.w, grid.h, reach);
             }
         }
 
         // Each channel's estimate, stretched back to the plane, then mixed in
-        // wherever the sample is not wholly background -- only there, since
-        // most of a frame is background and comes back untouched.
+        // over `[c0, c1)` branchlessly in u16 (when `k == 255`,
+        // `(px * 255 + 127) / 255 == px`, so background samples inside the
+        // span still come back untouched).
         let total: f32 = self.weights.iter().sum();
         self.est.resize(n, 0.0);
         for c in 0..C {
@@ -201,29 +268,76 @@ impl Fill {
             ensure(&mut slots.spread[c], pw, grid).prepare(&self.est);
         }
         let spreads: [&MaskUpscaler; C] = std::array::from_fn(|c| slots.spread[c].as_ref().expect("prepared above"));
-        for row in 0..ph {
-            let (c0, c1) = self.spans[row];
-            if c1 <= c0 {
-                continue;
+        if C == 1 {
+            let spread = spreads[0];
+            for row in 0..ph {
+                let (c0, c1) = self.spans[row];
+                if c1 <= c0 {
+                    continue;
+                }
+                let keeps = &self.keeps[row * pw + c0..row * pw + c1];
+                let (f0, f1, ff) = spread.rows(row, ph);
+                let (ff, fkeep) = (ff as u16, 256 - ff as u16);
+                let line = &mut p[row * pw + c0..row * pw + c1];
+                for (((px, &k), &a), &b) in line.iter_mut().zip(keeps).zip(&f0[c0..c1]).zip(&f1[c0..c1]) {
+                    let fill = (u16::from(a) * fkeep + u16::from(b) * ff) >> 8;
+                    let k = u16::from(k);
+                    *px = ((u16::from(*px) * k + fill * (255 - k) + 127) / 255) as u8;
+                }
             }
-            let keeps = &self.keeps[row * pw..][..pw];
-            let rows: [_; C] = std::array::from_fn(|c| spreads[c].rows(row, ph));
-            let line = &mut p[row * pw * C..][..pw * C];
-            for x in c0..c1 {
-                let k = keeps[x];
-                if k != 255 {
-                    for (c, (f0, f1, ff)) in rows.iter().enumerate() {
-                        line[x * C + c] = mix(line[x * C + c], lerp(f0[x], f1[x], *ff), k);
-                    }
+        } else {
+            let (su, sv) = (spreads[0], spreads[1]);
+            for row in 0..ph {
+                let (c0, c1) = self.spans[row];
+                if c1 <= c0 {
+                    continue;
+                }
+                let keeps = &self.keeps[row * pw + c0..row * pw + c1];
+                let (u0, u1, uf) = su.rows(row, ph);
+                let (v0, v1, vf) = sv.rows(row, ph);
+                let (uf, ukeep) = (uf as u16, 256 - uf as u16);
+                let (vf, vkeep) = (vf as u16, 256 - vf as u16);
+                let line = &mut p[row * pw * 2 + c0 * 2..row * pw * 2 + c1 * 2];
+                for (((((pair, &k), &ua), &ub), &va), &vb) in line
+                    .chunks_exact_mut(2)
+                    .zip(keeps)
+                    .zip(&u0[c0..c1])
+                    .zip(&u1[c0..c1])
+                    .zip(&v0[c0..c1])
+                    .zip(&v1[c0..c1])
+                {
+                    let k = u16::from(k);
+                    let inv = 255 - k;
+                    let fu = (u16::from(ua) * ukeep + u16::from(ub) * uf) >> 8;
+                    let fv = (u16::from(va) * vkeep + u16::from(vb) * vf) >> 8;
+                    pair[0] = ((u16::from(pair[0]) * k + fu * inv + 127) / 255) as u8;
+                    pair[1] = ((u16::from(pair[1]) * k + fv * inv + 127) / 255) as u8;
                 }
             }
         }
     }
 }
 
+dispatch! {
+    fn fill_luma_plane(f: &mut Fill, p: &mut [u8], pw: usize, ph: usize, scale: usize, r: usize, like: &MaskUpscaler) => {
+        let mut slots = std::mem::take(&mut f.luma);
+        f.plane::<1>(&mut slots, p, pw, ph, scale, r, like);
+        f.luma = slots;
+    };
+}
+
+dispatch! {
+    fn fill_chroma_plane(f: &mut Fill, p: &mut [u8], pw: usize, ph: usize, scale: usize, r: usize, like: &MaskUpscaler) => {
+        let mut slots = std::mem::take(&mut f.chroma);
+        f.plane::<2>(&mut slots, p, pw, ph, scale, r, like);
+        f.chroma = slots;
+    };
+}
+
 /// The upscaler in `slot`, rebuilt when the width or grid it was made for no
 /// longer matches -- the blur shrinks by a different factor as the radius
 /// moves.
+#[inline(always)]
 fn ensure(slot: &mut Option<MaskUpscaler>, width: usize, grid: MaskSize) -> &mut MaskUpscaler {
     if slot.as_ref().is_none_or(|u| u.width() != width || u.mask_size() != grid) {
         *slot = Some(MaskUpscaler::new(width, grid));
@@ -231,17 +345,23 @@ fn ensure(slot: &mut Option<MaskUpscaler>, width: usize, grid: MaskSize) -> &mut
     slot.as_mut().expect("just made")
 }
 
-/// Two bracketing rows mixed at weight `f` of 256.
+/// How much of a sample is background worth keeping, 0..=255, from its alpha,
+/// in `u16` (`255*255 + 127 = 65152 <= u16::MAX`).
+#[inline(always)]
+fn keep16(a: u16) -> u8 {
+    let b = 255 - a;
+    ((b * b + 127) / 255) as u8
+}
+
+/// Two bracketing rows mixed at weight `f` of 256 (used by tests).
+#[cfg(test)]
 #[inline(always)]
 fn lerp(a: u8, b: u8, f: u32) -> u8 {
     ((u32::from(a) * (256 - f) + u32::from(b) * f) >> 8) as u8
 }
 
 /// How much of a sample is background worth keeping, 0..=255, from its alpha.
-///
-/// Squared, so the soft band at the silhouette counts as mostly subject: half
-/// a hand's motion-blurred edge is still hand, and letting it into the
-/// estimate brings back a faint version of the glow this is here to remove.
+#[cfg(test)]
 #[inline(always)]
 fn keep(a: u8) -> u8 {
     let b = 255 - u32::from(a);
@@ -249,6 +369,7 @@ fn keep(a: u8) -> u8 {
 }
 
 /// `px` where it is background, `fill` where it is subject.
+#[cfg(test)]
 #[inline(always)]
 fn mix(px: u8, fill: u8, keep: u8) -> u8 {
     let k = u32::from(keep);
@@ -257,7 +378,14 @@ fn mix(px: u8, fill: u8, keep: u8) -> u8 {
 
 /// Box blur of a small float plane in place, edges clamped, radius `r`.
 /// Both passes walk rows, the vertical one carrying a running sum per column.
+#[cfg(test)]
 fn box_f32(p: &mut [f32], scratch: &mut [f32], w: usize, h: usize, r: usize) {
+    let mut sums = Vec::new();
+    box_f32_with_sums(p, scratch, &mut sums, w, h, r);
+}
+
+#[inline(always)]
+fn box_f32_with_sums(p: &mut [f32], scratch: &mut [f32], sums: &mut Vec<f32>, w: usize, h: usize, r: usize) {
     let n = (2 * r + 1) as f32;
     for y in 0..h {
         let row = &p[y * w..][..w];
@@ -268,7 +396,8 @@ fn box_f32(p: &mut [f32], scratch: &mut [f32], w: usize, h: usize, r: usize) {
             s += row[(x + r + 1).min(w - 1)] - row[x.saturating_sub(r)];
         }
     }
-    let mut sums: Vec<f32> = scratch[..w].iter().map(|&v| v * (r + 1) as f32).collect();
+    sums.clear();
+    sums.extend(scratch[..w].iter().map(|&v| v * (r + 1) as f32));
     for y in 1..=r {
         let row = &scratch[y.min(h - 1) * w..][..w];
         for (s, &v) in sums.iter_mut().zip(row) {
@@ -276,11 +405,12 @@ fn box_f32(p: &mut [f32], scratch: &mut [f32], w: usize, h: usize, r: usize) {
         }
     }
     for y in 0..h {
-        let add = (y + r + 1).min(h - 1);
-        let sub = y.saturating_sub(r);
-        for x in 0..w {
-            p[y * w + x] = sums[x] / n;
-            sums[x] += scratch[add * w + x] - scratch[sub * w + x];
+        let add = &scratch[(y + r + 1).min(h - 1) * w..][..w];
+        let sub = &scratch[y.saturating_sub(r) * w..][..w];
+        let out = &mut p[y * w..][..w];
+        for (((o, s), &a), &b) in out.iter_mut().zip(sums.iter_mut()).zip(add).zip(sub) {
+            *o = *s / n;
+            *s += a - b;
         }
     }
 }

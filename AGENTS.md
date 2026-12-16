@@ -365,8 +365,9 @@ and 8.83 → 1.98 for the 1080p-capture config.
 The rule that keeps it honest: **a dispatched body may only call
 `#[inline(always)]` code.** Whatever the compiler declines to inline is
 compiled once, for the baseline, and the AVX2 copy merely calls it -- nothing
-fails, the speed just quietly goes. The resample is not dispatched on purpose:
-its horizontal half is a gather, and AVX2 did nothing for it.
+fails, the speed just quietly goes. The resample originally stayed undispatched
+because auto-vectorisation could not widen its gather; it now uses explicit
+AVX2 `vpgatherdd` over a padded `column_mix` (see below).
 
 On an AVX2 machine the tests would only ever run the AVX2 copies, so
 `the_avx2_and_baseline_copies_agree` forces the baseline ones as well and
@@ -521,6 +522,70 @@ against 44.1 at blur 72 x3, and 42.7 against 37.6 replacing, all at 30.1 fps:
   that into the output for the blur to overwrite: the blur now reads it
   (`Blur::apply_filled_from`) and the blends take its stride. Only `none`, and
   `replace` before its image is decoded, still copy.
+
+**Output passthrough, zero-copy NPU tensors, and AVX2 across the remaining hot
+loops.** Measured on the real USB camera (`1920x1080@30` MJPEG, NPU matting,
+publishing to Studio Camera, `blur 30 x3`, E-cores 4-7 under `powersave` at
+~1.3 GHz) with `tools/cycles.py` and `/proc/<pid>/task/*/stat`, and on
+`examples/frame_cost` pinned to a P-core (CPU 2) and an E-core (CPU 4):
+
+- **Output `videoconvert` must stay in passthrough.** The output `appsrc` used
+  to fix `caps=video/x-raw,format=NV12,width=...,height=...,framerate=...` with
+  no `colorimetry`. At 1080p GStreamer inferred BT.709 (`matrix=3`) on `appsrc`
+  while `v4l2sink` fixated to `2:4:7:1` (BT.601, `matrix=4`), disabling
+  passthrough (`set passthrough 0`) and running an unintended full-frame
+  `NV12 -> AYUV -> 3x4 color matrix -> Bayer dither -> NV12` conversion on
+  every frame: **29.8% of a core (9.93 ms/frame)** on the `src:src` thread
+  alone. Propagating the camera's `colorimetry` and `chroma-site` from the
+  first frame's caps puts `videoconvert` into `passthrough = 1` (dropping
+  `src:src` to **1.6% / 0.53 ms/frame**, and total daemon cycles from **89.8 M**
+  to **43.3 M cycles/frame**), while keeping `videoconvert` in the pipeline if
+  a downstream reader ever locks a non-NV12 format. Output buffers are also
+  recycled from a `gst::BufferPool` instead of allocating 3.1 MB per frame, and
+  input caps are parsed only on change.
+- **Plugin-owned NPU tensors and fused mask filtering.** `Segmenter` now borrows
+  the `InferRequest`'s own input, output, and recurrent state tensors once
+  instead of allocating host `Tensor::new` buffers and calling `set_tensor` on
+  every frame (`examples/devices`: matting NPU host CPU **0.3 ms/frame** at 30
+  fps; `copy_and_set` vs `plugin_owned` on NPU: 1.15 → 0.35-0.65 ms CPU and
+  13.38 → 12.63 ms wall). `infer_into` writes the mask directly into the frame
+  loop's buffer instead of double-copying 576 KB, and `MaskFilter` runs in one
+  fused AVX2-dispatched pass with no `scratch` buffer.
+- **AVX2 across `blur`, `halve`/`double`, `fill`, `Resampler`, `MaskUpscaler`,
+  and `tint`**, plus `lto = "thin"` / `codegen-units = 1` in
+  `daemon/Cargo.toml`:
+  - `box_blur` / `box_blur_uv` transpose 8x8-byte tiles across 8 rows under
+    AVX2 so all 8 horizontal running sums and reciprocal multiplies execute in
+    one YMM register with contiguous 8-byte loads and stores, and `Blur` reuses
+    its vertical `col_sums` buffer. `halve` (`C == 1`) uses `vpmaddubsw`, and
+    `double` interleaves 32 output bytes per iteration in AVX2.
+  - `Fill` runs under `dispatch!`, skips writing `keeps` outside each row's
+    subject span, accumulates pure-background blocks without reading `keeps`,
+    runs `keep` and `mix` branchlessly in `u16`, reuses `box_sums`, and calls
+    `MaskUpscaler::prepare_quantized` without copying the quantized mask.
+  - `Resampler` pre-subtracts `lo` in `aim()`, appends one duplicate sample to
+    `column_mix` so `x_next` is always `x_off + 1`, and gathers 8 adjacent pairs
+    per instruction with AVX2 `_mm256_i32gather_epi32`.
+  - Every dispatched path keeps exact bit-for-bit output and is pinned against
+    its baseline copy in `the_avx2_and_baseline_copies_agree` and the existing
+    reference tests (`blur_is_what_it_was`, `the_fill_is_what_it_was`,
+    `resampling_is_what_it_was`, `blending_a_sparse_mask_is_what_it_was`).
+
+| `frame_cost`, ms/frame (P-core / E-core) | before | after |
+|---|---|---|
+| 1080p, blur 20 x1 (blur / fill / total) | 0.96 / 1.02 / **2.49** (E: 1.71 / 1.48 / **3.88**) | 0.59 / 0.54 / **1.62** (E: 0.89 / 0.87 / **2.44**) |
+| 1080p, blur 30 x3 (blur / fill / total) | 2.10 / 1.00 / **3.66** (E: 3.25 / 1.50 / **5.44**) | 1.36 / 0.36 / **2.25** (E: 1.73 / 0.87 / **3.27**) |
+| 1080p, blur 72 x3 (blur / fill / total) | 0.90 / 0.47 / **1.87** | 0.59 / 0.32 / **1.39** |
+| 720p, blur 12 x2 (blur / fill / total) | 0.68 / 0.50 / **1.49** | 0.38 / 0.28 / **0.95** |
+| 1080p → 720p, blur 108 x3 (resample / total) | 1.33 / **2.27** (E: 1.85 / **3.28**) | 0.45 / **1.15** (E: 1.10 / **2.18**) |
+
+Live on the USB camera (`1920x1080@30` MJPEG, NPU matting, Studio Camera,
+`blur 30 x3`, E-cores 4-7, `tools/cycles.py 8`): **89.8 M → 34.7 M cycles/frame**
+(-61.4%) and **269.4 M → 107.1 M instructions/frame** (-60.2%); per-thread CPU
+at 30 fps dropped from `src:src` 29.8% + `studio-effects-` 32.4% (62.2%
+excluding libjpeg-turbo) to `src:src` 1.6% + `studio-effects-` 18.8% (20.4%
+excluding libjpeg-turbo; 68.0% total with `camera:src` at 47.6%), with live
+frame-loop `blur` down from ~8.5 ms to ~4.5 ms.
 
 **Inference latency has a floor of about 12 ms on this NPU.** None of
 `PERFORMANCE_HINT=LATENCY`, `NPU_TURBO`, `MODEL_PRIORITY` or an f16 precision

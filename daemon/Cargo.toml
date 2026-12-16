@@ -10,3 +10,7 @@ gstreamer = "0.25.3"
 gstreamer-app = "0.25.2"
 gstreamer-video = "0.25.3"
 openvino = "0.11.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
