@@ -715,6 +715,9 @@ fn main() -> Result<()> {
                 println!("restoring the {} model chosen last time", initial.model);
                 seg = other;
                 loaded = initial.model.clone();
+                // The restored model may see a different grid, so everything
+                // sized by the mask must be rebuilt to match it.
+                (upscaler, mask_filter, mask) = mask_stage(&seg, w, &args);
             }
             Err(e) => {
                 eprintln!("cannot load the remembered {} model: {e:#}", initial.model);
