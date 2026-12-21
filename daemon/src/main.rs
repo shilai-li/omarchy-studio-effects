@@ -562,7 +562,7 @@ fn main() -> Result<()> {
         .map(|dev| -> Result<(gst::Pipeline, gst_app::AppSrc)> {
             let desc = format!(
                 "appsrc name=src is-live=true format=time \
-                 ! videoconvert ! v4l2sink device={dev} sync=false",
+                 ! videoconvert ! video/x-raw,format=YUY2 ! v4l2sink device={dev} sync=false",
             );
             let p = gst::parse::launch(&desc)
                 .context("building the output pipeline")?
