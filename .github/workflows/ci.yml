@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scripts:
+    name: Widget and packaging tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure ripgrep is installed
+        run: |
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+
+      - name: Validate manifest and shell syntax
+        run: |
+          jq empty manifest.json
+          bash -n test/*.sh packaging/setup.sh packaging/studio-effects-loopback-prepare packaging/studio-effects-voice-default
+
+      - name: Run widget model tests
+        run: bash test/model-test.sh
+
+      - name: Run loopback-prepare tests
+        run: bash test/loopback-prepare-test.sh
+
+      - name: Run setup script tests
+        run: bash test/setup-test.sh
+
+  daemon:
+    name: Rust daemon test and build (Arch)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust, OpenVINO, and GStreamer
+        run: pacman -Syu --noconfirm --needed rust openvino gstreamer gst-plugins-base-libs python
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon
+
+      - name: Check all targets
+        working-directory: daemon
+        run: cargo check --locked --all-targets
+
+      - name: Run Rust tests
+        working-directory: daemon
+        run: cargo test --locked
+
+      - name: Build release binaries
+        working-directory: daemon
+        run: cargo build --locked --release
+
+      - name: Run systemd unit argument tests
+        run: |
+          if [ -d /sys/class/video4linux ]; then
+            bash test/unit-args-test.sh
+          else
+            echo "Skipping test/unit-args-test.sh: /sys/class/video4linux is absent on this runner"
+          fi
