@@ -46,7 +46,13 @@ jobs:
         run: bash test/loopback-prepare-test.sh
 
       - name: Run setup script tests
-        run: bash test/setup-test.sh
+        run: |
+          stubs="$(mktemp -d)"
+          trap 'rm -rf "$stubs"' EXIT
+          printf '#!/bin/sh\nexit 0\n' > "$stubs/pacman"
+          printf '#!/bin/sh\nexit 0\n' > "$stubs/makepkg"
+          chmod +x "$stubs/pacman" "$stubs/makepkg"
+          PATH="$PATH:$stubs" bash test/setup-test.sh
 
   daemon:
     name: Rust daemon test and build (Arch)
@@ -57,7 +63,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust, OpenVINO, and GStreamer
-        run: pacman -Syu --noconfirm --needed rust openvino gstreamer gst-plugins-base-libs python
+        run: pacman -Syu --noconfirm --needed rust openvino gstreamer gst-plugins-base gst-plugins-good python
 
       - uses: Swatinem/rust-cache@v2
         with:
